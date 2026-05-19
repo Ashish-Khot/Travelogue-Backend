@@ -64,6 +64,7 @@ const allowedOrigins = new Set(
     'http://127.0.0.1:5173',
     'http://localhost:5174',
     'http://127.0.0.1:5174',
+    'https://travelogue-frontend-swart.vercel.app',
     ...parseOriginList(process.env.CORS_ALLOWED_ORIGINS),
     ...parseOriginList(process.env.FRONTEND_PUBLIC_URL),
     ...parseOriginList(process.env.APP_PUBLIC_URL),
