@@ -48,21 +48,28 @@ const app = express();
 
 connectDB();
 
-const allowedDevOrigins = new Set([
-  'http://localhost:5173',
-  'http://127.0.0.1:5173',
-  'http://localhost:5174',
-  'http://127.0.0.1:5174',
-]);
+const stripTrailingSlash = (value = '') => String(value).replace(/\/+$/, '');
+const normalizeOrigin = (value = '') =>
+  stripTrailingSlash(String(value).trim().replace(/^['"]|['"]$/g, ''));
 
-const corsAllowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
-  .split(',')
-  .map((origin) => origin.trim())
-  .filter(Boolean);
+const parseOriginList = (value = '') =>
+  String(value)
+    .split(/[,\n]/)
+    .map((entry) => normalizeOrigin(entry))
+    .filter(Boolean);
 
-for (const origin of corsAllowedOrigins) {
-  allowedDevOrigins.add(origin);
-}
+const allowedOrigins = new Set(
+  [
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    'http://localhost:5174',
+    'http://127.0.0.1:5174',
+    ...parseOriginList(process.env.CORS_ALLOWED_ORIGINS),
+    ...parseOriginList(process.env.FRONTEND_PUBLIC_URL),
+    ...parseOriginList(process.env.APP_PUBLIC_URL),
+    ...parseOriginList(process.env.CLIENT_URL),
+  ].map((origin) => normalizeOrigin(origin))
+);
 
 const allowedDevOriginPatterns = [
   /^https?:\/\/localhost:\d{2,5}$/,
@@ -73,13 +80,18 @@ const allowedDevOriginPatterns = [
 ];
 
 function isAllowedOrigin(origin) {
-  if (allowedDevOrigins.has(origin)) {
+  const normalizedOrigin = normalizeOrigin(origin);
+  if (!normalizedOrigin) {
     return true;
   }
-  return allowedDevOriginPatterns.some((pattern) => pattern.test(origin));
+
+  if (allowedOrigins.has(normalizedOrigin)) {
+    return true;
+  }
+  return allowedDevOriginPatterns.some((pattern) => pattern.test(normalizedOrigin));
 }
 
-app.use(cors({
+const corsOptions = {
   origin(origin, callback) {
     if (!origin || isAllowedOrigin(origin)) {
       callback(null, true);
@@ -90,7 +102,9 @@ app.use(cors({
     callback(new Error(`CORS blocked origin: ${origin}`));
   },
   credentials: true
-}));
+};
+
+app.use(cors(corsOptions));
 
 
 app.use(express.json({ limit: '8mb' }));
