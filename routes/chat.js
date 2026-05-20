@@ -4,6 +4,7 @@ const Chat = require('../models/Chat');
 const Message = require('../models/Message');
 const Booking = require('../models/Booking');
 const HotelBooking = require('../models/HotelBooking');
+const Hotel = require('../models/Hotel');
 const User = require('../models/User');
 const Tourist = require('../models/Tourist');
 const mongoose = require('mongoose');
@@ -64,6 +65,21 @@ function containsPersonalInfo(content) {
         phoneRegex.test(content) ||
         urlRegex.test(content)
     );
+}
+
+function toTimestamp(value) {
+    if (!value) return 0;
+    const date = new Date(value);
+    const time = date.getTime();
+    return Number.isNaN(time) ? 0 : time;
+}
+
+function buildMessagePreview(message) {
+    if (!message) return '';
+    if (message.isDeleted) return 'Message deleted';
+    if (message.messageType === 'IMAGE') return message.content || 'Image';
+    if (message.messageType === 'FILE') return message.attachmentName || message.content || 'File';
+    return message.content || '';
 }
 
 /* =========================================================
@@ -250,6 +266,160 @@ router.get('/direct/:touristId/:guideId', verifyToken, async (req, res) => {
     } catch (err) {
         console.error(err);
         res.status(500).json({ error: 'Server error' });
+    }
+});
+
+// GET /api/chat/tourist/:touristId/contacts
+// Returns contacts with latest message and unread count for tourist chat list ordering/badges.
+router.get('/tourist/:touristId/contacts', verifyToken, async (req, res) => {
+    try {
+        const { touristId } = req.params;
+        const includeAll = req.query.includeAll === 'true';
+
+        if (req.user.userId !== touristId && req.user.role !== 'admin') {
+            return res.status(403).json({ message: 'Access denied' });
+        }
+
+        const [chats, bookings, hotels] = await Promise.all([
+            Chat.find({ touristId })
+                .populate('guideId', 'name email avatar country role')
+                .sort({ updatedAt: -1 }),
+            Booking.find({ touristId })
+                .populate('guideId', 'name email avatar country role')
+                .sort({ updatedAt: -1, createdAt: -1 }),
+            includeAll
+                ? Hotel.find({}).select('user ownerName name images country').lean()
+                : Promise.resolve([])
+        ]);
+
+        const hotelByUserId = new Map();
+        hotels.forEach((hotel) => {
+            const ownerId = hotel?.user ? hotel.user.toString() : '';
+            if (!ownerId) return;
+            hotelByUserId.set(ownerId, hotel);
+        });
+
+        const contacts = new Map();
+
+        const upsertContact = (guideId, payload) => {
+            if (!guideId) return;
+            const existing = contacts.get(guideId) || {};
+            const nextLastTime = toTimestamp(payload.lastMessageAt || payload.lastMessage?.createdAt);
+            const existingLastTime = toTimestamp(existing.lastMessageAt || existing.lastMessage?.createdAt);
+            const shouldOverrideLast = nextLastTime >= existingLastTime;
+
+            contacts.set(guideId, {
+                ...existing,
+                ...payload,
+                userId: guideId,
+                lastMessage: shouldOverrideLast ? (payload.lastMessage || existing.lastMessage || null) : (existing.lastMessage || payload.lastMessage || null),
+                lastMessageAt: shouldOverrideLast ? (payload.lastMessageAt || payload.lastMessage?.createdAt || existing.lastMessageAt || null) : (existing.lastMessageAt || payload.lastMessageAt || null),
+                preview: shouldOverrideLast ? (payload.preview || existing.preview || '') : (existing.preview || payload.preview || ''),
+                unreadCount: typeof payload.unreadCount === 'number' ? payload.unreadCount : (existing.unreadCount || 0),
+            });
+        };
+
+        bookings.forEach((booking) => {
+            const guide = booking?.guideId;
+            const guideId = guide?._id?.toString();
+            if (!guideId) return;
+            const hotelProfile = hotelByUserId.get(guideId);
+            const isHotel = guide?.role === 'hotel' || !!hotelProfile;
+
+            upsertContact(guideId, {
+                chatId: null,
+                bookingId: booking?._id || null,
+                type: isHotel ? 'hotel' : 'guide',
+                name: isHotel
+                    ? (hotelProfile?.name || hotelProfile?.ownerName || guide?.name || 'Hotel')
+                    : (guide?.name || 'Guide'),
+                avatar: isHotel
+                    ? (hotelProfile?.images?.[0] || guide?.avatar || '')
+                    : (guide?.avatar || ''),
+                email: guide?.email || '',
+                subtitle: isHotel
+                    ? (hotelProfile?.ownerName ? `Owner: ${hotelProfile.ownerName}` : 'Hotel admin')
+                    : (guide?.country || ''),
+                lastMessage: null,
+                lastMessageAt: booking?.updatedAt || booking?.createdAt || null,
+                unreadCount: 0,
+                preview: '',
+            });
+        });
+
+        for (const chat of chats) {
+            const guide = chat?.guideId;
+            const guideId = guide?._id?.toString();
+            if (!guideId) continue;
+
+            const [lastMessage, unreadCount] = await Promise.all([
+                Message.findOne({
+                    chatId: chat._id,
+                    deletedFor: { $ne: req.user.userId }
+                }).sort({ createdAt: -1 }),
+                Message.countDocuments({
+                    chatId: chat._id,
+                    isRead: false,
+                    senderId: { $ne: req.user.userId },
+                    deletedFor: { $ne: req.user.userId }
+                })
+            ]);
+
+            const hotelProfile = hotelByUserId.get(guideId);
+            const isHotel = guide?.role === 'hotel' || !!hotelProfile;
+
+            upsertContact(guideId, {
+                chatId: chat._id,
+                bookingId: chat?.bookingId || null,
+                type: isHotel ? 'hotel' : 'guide',
+                name: isHotel
+                    ? (hotelProfile?.name || hotelProfile?.ownerName || guide?.name || 'Hotel')
+                    : (guide?.name || 'Guide'),
+                avatar: isHotel
+                    ? (hotelProfile?.images?.[0] || guide?.avatar || '')
+                    : (guide?.avatar || ''),
+                email: guide?.email || '',
+                subtitle: isHotel
+                    ? (hotelProfile?.ownerName ? `Owner: ${hotelProfile.ownerName}` : 'Hotel admin')
+                    : (guide?.country || ''),
+                lastMessage: lastMessage || null,
+                lastMessageAt: lastMessage?.createdAt || chat?.updatedAt || null,
+                unreadCount,
+                preview: buildMessagePreview(lastMessage),
+            });
+        }
+
+        if (includeAll) {
+            hotels.forEach((hotel) => {
+                const guideId = hotel?.user ? hotel.user.toString() : '';
+                if (!guideId || contacts.has(guideId)) return;
+                upsertContact(guideId, {
+                    chatId: null,
+                    bookingId: null,
+                    type: 'hotel',
+                    name: hotel?.name || hotel?.ownerName || 'Hotel',
+                    avatar: hotel?.images?.[0] || '',
+                    email: '',
+                    subtitle: hotel?.ownerName ? `Owner: ${hotel.ownerName}` : 'Hotel admin',
+                    lastMessage: null,
+                    lastMessageAt: hotel?.updatedAt || hotel?.createdAt || null,
+                    unreadCount: 0,
+                    preview: '',
+                });
+            });
+        }
+
+        const contactList = Array.from(contacts.values()).sort((a, b) => {
+            const aTime = toTimestamp(a.lastMessageAt || a.lastMessage?.createdAt);
+            const bTime = toTimestamp(b.lastMessageAt || b.lastMessage?.createdAt);
+            if (aTime !== bTime) return bTime - aTime;
+            return (a.name || '').localeCompare(b.name || '');
+        });
+
+        const totalUnread = contactList.reduce((sum, item) => sum + (item.unreadCount || 0), 0);
+        res.json({ contacts: contactList, totalUnread });
+    } catch (err) {
+        res.status(500).json({ message: 'Server error', error: err.message });
     }
 });
 
@@ -737,6 +907,43 @@ router.get('/hotel/:hotelId/summary', verifyToken, async (req, res) => {
             .sort({ createdAt: -1 })
             .populate('senderId', 'name avatar');
         res.json({ messagesToday, latestMessage });
+    } catch (err) {
+        res.status(500).json({ message: 'Server error', error: err.message });
+    }
+});
+
+// POST /api/chat/:chatId/read
+// Marks unread messages in this chat as read for current user.
+router.post('/:chatId/read', verifyToken, async (req, res) => {
+    try {
+        const { chatId } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(chatId)) {
+            return res.status(400).json({ message: 'Invalid chat id.' });
+        }
+
+        const chat = await Chat.findById(chatId).select('touristId guideId');
+        if (!chat) {
+            return res.status(404).json({ message: 'Chat not found.' });
+        }
+
+        const isParticipant = [chat.touristId?.toString(), chat.guideId?.toString()].includes(req.user.userId);
+        if (!isParticipant && req.user.role !== 'admin') {
+            return res.status(403).json({ message: 'Forbidden' });
+        }
+
+        const result = await Message.updateMany(
+            {
+                chatId,
+                isRead: false,
+                senderId: { $ne: req.user.userId },
+                deletedFor: { $ne: req.user.userId }
+            },
+            {
+                $set: { isRead: true }
+            }
+        );
+
+        res.json({ success: true, markedCount: result?.modifiedCount || 0 });
     } catch (err) {
         res.status(500).json({ message: 'Server error', error: err.message });
     }
