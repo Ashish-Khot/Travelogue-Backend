@@ -8,6 +8,7 @@ const { verifyToken, authorizeRoles } = require('../middleware/auth');
 const router = express.Router();
 const MS_PER_DAY = 1000 * 60 * 60 * 24;
 const BLOCKING_BOOKING_STATUSES = ['pending', 'confirmed', 'checked_in'];
+const HOTEL_BOOKING_STATUSES = ['pending', 'confirmed', 'cancelled', 'checked_in', 'completed'];
 
 const parseDateOnly = (value) => {
   if (typeof value !== 'string') return null;
@@ -16,6 +17,52 @@ const parseDateOnly = (value) => {
   const [year, month, day] = parts;
   if (!year || !month || !day) return null;
   return new Date(year, month - 1, day);
+};
+
+const toStartOfDay = (value) => {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  date.setHours(0, 0, 0, 0);
+  return date;
+};
+
+const formatDateLabel = (value) => {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return 'the required date';
+  return new Intl.DateTimeFormat('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  }).format(date);
+};
+
+const getAllowedStatusTransitions = (booking, today = new Date()) => {
+  const currentStatus = String(booking?.status || '').toLowerCase();
+  const allowed = new Set([currentStatus]);
+
+  const todayStart = toStartOfDay(today);
+  const checkInStart = toStartOfDay(booking?.checkIn);
+  const checkOutStart = toStartOfDay(booking?.checkOut);
+  const canCheckInNow =
+    Boolean(todayStart && checkInStart && checkOutStart) &&
+    todayStart >= checkInStart &&
+    todayStart < checkOutStart;
+  const canCompleteNow =
+    Boolean(todayStart && checkOutStart) &&
+    todayStart > checkOutStart;
+
+  if (currentStatus === 'pending') {
+    allowed.add('confirmed');
+    allowed.add('cancelled');
+  } else if (currentStatus === 'confirmed') {
+    allowed.add('cancelled');
+    if (canCheckInNow) allowed.add('checked_in');
+    if (canCompleteNow) allowed.add('completed');
+  } else if (currentStatus === 'checked_in') {
+    if (canCompleteNow) allowed.add('completed');
+  }
+
+  return { allowed, canCheckInNow, canCompleteNow, checkInStart, checkOutStart };
 };
 
 const getOverlapQuery = ({ hotelId, checkInDate, checkOutDate }) => {
@@ -333,8 +380,8 @@ router.get('/hotel', verifyToken, authorizeRoles('hotel'), async (req, res) => {
 router.patch('/:id/status', verifyToken, authorizeRoles('hotel'), async (req, res) => {
   try {
     const { status } = req.body;
-    const allowed = ['pending', 'confirmed', 'cancelled', 'checked_in', 'completed'];
-    if (!allowed.includes(status)) {
+    const nextStatus = String(status || '').toLowerCase().trim();
+    if (!HOTEL_BOOKING_STATUSES.includes(nextStatus)) {
       return res.status(400).json({ message: 'Invalid status.' });
     }
     const booking = await HotelBooking.findById(req.params.id);
@@ -347,10 +394,32 @@ router.patch('/:id/status', verifyToken, authorizeRoles('hotel'), async (req, re
     if (booking.status === 'completed') {
       return res.status(400).json({ message: 'Completed bookings cannot be changed.' });
     }
-    const previousStatus = booking.status;
+    const previousStatus = String(booking.status || '').toLowerCase();
+    const {
+      allowed,
+      canCheckInNow,
+      canCompleteNow,
+      checkInStart,
+      checkOutStart,
+    } = getAllowedStatusTransitions(booking, new Date());
+    if (!allowed.has(nextStatus)) {
+      if (nextStatus === 'checked_in' && !canCheckInNow) {
+        return res.status(400).json({
+          message: `Check-in can be marked only between ${formatDateLabel(checkInStart)} and before ${formatDateLabel(checkOutStart)}.`,
+        });
+      }
+      if (nextStatus === 'completed' && !canCompleteNow) {
+        return res.status(400).json({
+          message: `Booking can be completed only after ${formatDateLabel(checkOutStart)}.`,
+        });
+      }
+      return res.status(400).json({
+        message: `Cannot change booking status from ${previousStatus} to ${nextStatus}.`,
+      });
+    }
     const bookedRooms = Math.max(1, Number(booking.roomCount) || 1);
 
-    if (status === 'confirmed' && previousStatus !== 'confirmed') {
+    if (nextStatus === 'confirmed' && previousStatus !== 'confirmed') {
       if (!booking.roomReserved && booking.roomType) {
         try {
           await adjustRoomAvailability({
@@ -367,14 +436,14 @@ router.patch('/:id/status', verifyToken, authorizeRoles('hotel'), async (req, re
       }
     }
 
-    if ((status === 'cancelled' || status === 'completed') && booking.roomReserved && booking.roomType) {
+    if ((nextStatus === 'cancelled' || nextStatus === 'completed') && booking.roomReserved && booking.roomType) {
       try {
         await adjustRoomAvailability({
           hotelOwnerId: booking.hotelOwnerId,
           roomType: booking.roomType,
           delta: bookedRooms,
           bookingId: booking._id,
-          reason: status === 'completed' ? 'release_on_complete' : 'release_on_cancel',
+          reason: nextStatus === 'completed' ? 'release_on_complete' : 'release_on_cancel',
         });
         booking.roomReserved = false;
       } catch (roomErr) {
@@ -382,7 +451,7 @@ router.patch('/:id/status', verifyToken, authorizeRoles('hotel'), async (req, re
       }
     }
 
-    booking.status = status;
+    booking.status = nextStatus;
     await booking.save();
     await booking.populate('touristId', 'name email phone avatar');
     await booking.populate('hotelId', 'name email phone address cityState hotelType images amenities');

@@ -14,6 +14,10 @@ const JWT_SECRET = process.env.JWT_SECRET;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const PHONE_REGEX = /^\d{10}$/;
 const PASSWORD_MIN_LENGTH = 6;
+const SYSTEM_ADMIN_STATIC_EMAIL = "travelogue34@gmail.com";
+const SYSTEM_ADMIN_STATIC_PASSWORD = "Tour@1234";
+const SYSTEM_ADMIN_STATIC_NAME = "System Admin";
+const SYSTEM_ADMIN_STATIC_PHONE = "0000000000";
 const IDENTITY_PROOF_MAX_SIZE = 8 * 1024 * 1024;
 const IDENTITY_PROOF_UPLOAD_DIR = path.join(__dirname, "../uploads/identity-proofs");
 const IDENTITY_PROOF_MIME_TYPES = new Set([
@@ -26,6 +30,34 @@ const IDENTITY_PROOF_MIME_TYPES = new Set([
 const IDENTITY_PROOF_EXTENSIONS = new Set([".pdf", ".jpg", ".jpeg", ".png", ".webp", ".gif"]);
 
 fs.mkdirSync(IDENTITY_PROOF_UPLOAD_DIR, { recursive: true });
+
+function getSystemAdminConfig() {
+  return {
+    email: SYSTEM_ADMIN_STATIC_EMAIL.toLowerCase().trim(),
+    password: SYSTEM_ADMIN_STATIC_PASSWORD,
+    name: SYSTEM_ADMIN_STATIC_NAME,
+    phone: SYSTEM_ADMIN_STATIC_PHONE
+  };
+}
+
+function toAuthUserPayload(user) {
+  return {
+    _id: user._id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    phone: user.phone,
+    country: user.country || "",
+    interests: user.interests || "",
+    address: user.address || "",
+    amenities: user.amenities || [],
+    hotelImages: user.hotelImages || [],
+    nationality: user.nationality || "",
+    language: user.language || "",
+    avatar: user.avatar,
+    isVerified: user.isVerified
+  };
+}
 
 function normalizePhoneNumber(phone) {
   return String(phone || "").replace(/\D/g, "");
@@ -133,12 +165,17 @@ router.post("/register", handleIdentityProofUpload, async (req, res) => {
     } = req.body;
     const normalizedEmail = (email || "").toLowerCase().trim();
     const normalizedPhone = normalizePhoneNumber(phone);
-    const normalizedRole = role || "tourist";
+    const normalizedRole = String(role || "tourist").toLowerCase().trim();
+    const { email: systemAdminEmail } = getSystemAdminConfig();
     const normalizedAmenities = normalizeAmenities(amenities);
     const fail = (status, message, extra = {}) => {
       removeUploadedFile(req.file);
       return res.status(status).json({ message, ...extra });
     };
+
+    if (normalizedRole === "admin") {
+      return fail(403, "Admin registration is disabled. Admin accounts are system-managed.");
+    }
 
     // Validate
     if (!name || !email || !password || !phone) {
@@ -146,6 +183,9 @@ router.post("/register", handleIdentityProofUpload, async (req, res) => {
     }
     if (!EMAIL_REGEX.test(normalizedEmail)) {
       return fail(400, "Enter a valid email address");
+    }
+    if (systemAdminEmail && normalizedEmail === systemAdminEmail) {
+      return fail(403, "This email is reserved for system admin access");
     }
     if (!PHONE_REGEX.test(normalizedPhone)) {
       return fail(400, "Enter a 10-digit mobile number");
@@ -300,6 +340,14 @@ router.post('/login', async (req, res) => {
   try {
     const { email, password, role } = req.body;
     const normalizedEmail = (email || '').toLowerCase().trim();
+    const requestedRole = String(role || '').toLowerCase().trim();
+    const {
+      email: systemAdminEmail,
+      password: systemAdminPassword,
+      name: systemAdminName,
+      phone: systemAdminPhone
+    } = getSystemAdminConfig();
+
     if (!normalizedEmail || !password) {
       return res.status(400).json({ message: 'Email and password are required' });
     }
@@ -311,57 +359,103 @@ router.post('/login', async (req, res) => {
         message: `Password must be at least ${PASSWORD_MIN_LENGTH} characters`
       });
     }
+    if (!JWT_SECRET) {
+      return res.status(500).json({ message: 'Server misconfigured: JWT_SECRET is missing' });
+    }
+
+    if (requestedRole === 'admin') {
+      if (!systemAdminEmail || !systemAdminPassword) {
+        return res.status(500).json({
+          message: 'Admin login is not configured on the server.'
+        });
+      }
+
+      if (normalizedEmail !== systemAdminEmail || password !== systemAdminPassword) {
+        return res.status(400).json({ message: 'Invalid credentials' });
+      }
+
+      let adminUser = await User.findOne({ email: systemAdminEmail });
+      if (!adminUser) {
+        adminUser = await User.create({
+          name: systemAdminName,
+          email: systemAdminEmail,
+          password: systemAdminPassword,
+          phone: String(systemAdminPhone || '0000000000'),
+          role: 'admin',
+          interests: ''
+        });
+      } else if (adminUser.role !== 'admin') {
+        adminUser.role = 'admin';
+        if (!String(adminUser.phone || '').trim()) {
+          adminUser.phone = String(systemAdminPhone || '0000000000');
+        }
+        if (!String(adminUser.name || '').trim()) {
+          adminUser.name = systemAdminName;
+        }
+        adminUser.password = systemAdminPassword;
+        await adminUser.save();
+      }
+
+      const token = jwt.sign(
+        { userId: adminUser._id, role: adminUser.role },
+        JWT_SECRET,
+        { expiresIn: '7d' }
+      );
+
+      return res.json({
+        user: toAuthUserPayload(adminUser),
+        token
+      });
+    }
+
     const user = await User.findOne({ email: normalizedEmail });
     if (!user) {
       return res.status(400).json({ message: 'Invalid credentials' });
     }
-    if (role && user.role !== role) {
+    if (requestedRole && user.role !== requestedRole) {
       return res.status(403).json({
         message: `This account belongs to ${user.role}. Select ${user.role} to continue.`
       });
     }
-    if (!user.password) {
-      return res.status(400).json({ message: 'Password login not available for this user' });
-    }
-    const isBcryptHash = typeof user.password === 'string' && user.password.startsWith('$2');
-    let isMatch = false;
-    if (isBcryptHash) {
-      isMatch = await bcrypt.compare(password, user.password);
-    } else {
-      // Legacy plaintext passwords: allow once, then upgrade to bcrypt.
-      isMatch = password === user.password;
-      if (isMatch) {
-        const hashed = await bcrypt.hash(password, 10);
-        user.password = hashed;
-        await user.save();
+
+    if (user.role === 'admin') {
+      if (!systemAdminEmail || !systemAdminPassword) {
+        return res.status(500).json({
+          message: 'Admin login is not configured on the server.'
+        });
       }
+      if (user.email !== systemAdminEmail || password !== systemAdminPassword) {
+        return res.status(400).json({ message: 'Invalid credentials' });
+      }
+    } else {
+      if (!user.password) {
+        return res.status(400).json({ message: 'Password login not available for this user' });
+      }
+
+      const isBcryptHash = typeof user.password === 'string' && user.password.startsWith('$2');
+      let isMatch = false;
+      if (isBcryptHash) {
+        isMatch = await bcrypt.compare(password, user.password);
+      } else {
+        // Legacy plaintext passwords: allow once, then upgrade to bcrypt.
+        isMatch = password === user.password;
+        if (isMatch) {
+          const hashed = await bcrypt.hash(password, 10);
+          user.password = hashed;
+          await user.save();
+        }
+      }
+      if (!isMatch) return res.status(400).json({ message: 'Invalid credentials' });
     }
-    if (!isMatch) return res.status(400).json({ message: 'Invalid credentials' });
-    if (!JWT_SECRET) {
-      return res.status(500).json({ message: 'Server misconfigured: JWT_SECRET is missing' });
-    }
+
     const token = jwt.sign(
       { userId: user._id, role: user.role },
       JWT_SECRET,
       { expiresIn: '7d' }
     );
+
     res.json({
-      user: {
-        _id: user._id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        phone: user.phone,
-        country: user.country || '',
-        interests: user.interests || '',
-        address: user.address || '',
-        amenities: user.amenities || [],
-        hotelImages: user.hotelImages || [],
-        nationality: user.nationality || '',
-        language: user.language || '',
-        avatar: user.avatar,
-        isVerified: user.isVerified
-      },
+      user: toAuthUserPayload(user),
       token
     });
   } catch (err) {

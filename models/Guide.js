@@ -32,6 +32,18 @@ const GuideSchema = new mongoose.Schema({
     enum: ['hourly', 'daily'],
     default: 'daily'
   },
+  serviceDestinations: [{
+    destination: {
+      type: String,
+      trim: true,
+      required: true
+    },
+    price: {
+      type: Number,
+      default: 0,
+      min: 0
+    }
+  }],
   ratings: {
     type: Number,
     default: 4.5
@@ -134,6 +146,44 @@ const GuideSchema = new mongoose.Schema({
   verifiedPayment: {
     type: Boolean,
     default: false
+  },
+  acceptManualUpi: {
+    type: Boolean,
+    default: false
+  },
+  upiId: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  upiPayeeName: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  upiQrImage: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  upiQrPublicId: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  advancePaymentType: {
+    type: String,
+    enum: ['percentage', 'fixed'],
+    default: 'percentage'
+  },
+  advancePaymentValue: {
+    type: Number,
+    default: 20
+  },
+  advancePaymentNotes: {
+    type: String,
+    trim: true,
+    default: ''
   },
   lastBookingDate: {
     type: Date,

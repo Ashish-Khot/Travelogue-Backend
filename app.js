@@ -40,6 +40,7 @@ const healthRouter = require('./routes/health');
 const virtualGuideRouter = require('./routes/virtualGuide');
 const touristAgentRouter = require('./routes/touristAgent');
 const itineraryRouter = require('./routes/itinerary');
+const tourRouter = require('./routes/tour');
 
 
 const path = require('path');
@@ -152,6 +153,7 @@ app.use('/api/health', healthRouter); // External API health checks
 app.use('/api/virtual-guide', virtualGuideRouter); // Virtual guide AI chat
 app.use('/api/touristAgent', touristAgentRouter); // Tourist command agent
 app.use('/api/itinerary', itineraryRouter); // Itinerary planner
+app.use('/api/tour', tourRouter); // Guide-created tours
 
 app.use('/api/room', roomRouter); // Hotel room endpoints
 app.use('/api/review', reviewRouter); // Guide review endpoints
